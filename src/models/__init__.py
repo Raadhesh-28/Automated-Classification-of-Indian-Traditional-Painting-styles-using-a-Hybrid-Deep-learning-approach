@@ -1,4 +1,5 @@
-"""
-Module initialization for model architectures.
-Part of the Indian Traditional Painting Classification project.
-"""
+"""Model exports for traditional Indian art classification."""
+
+from src.models.gated_fusion import AdaptiveGatedFusionModel, MultiScaleAttentionPool
+
+__all__ = ["AdaptiveGatedFusionModel", "MultiScaleAttentionPool"]

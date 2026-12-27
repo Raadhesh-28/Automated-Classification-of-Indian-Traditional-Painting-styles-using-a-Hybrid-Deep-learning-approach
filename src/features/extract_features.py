@@ -1,223 +1,113 @@
-"""
-Handcrafted feature extraction module for the Indian traditional painting classification project.
+"""Unified 28-dimensional handcrafted aesthetic feature extractor.
 
-This script parses raw images and computes mathematical features:
-- Mean R, G, B colors and global color variance
-- Edge density via Canny edge detection
-- Horizontal symmetry via Mean Squared Error comparison
-- Texture entropy via Shannon Entropy
+Combines:
+- 10 Color Palette features (`color_features.py`)
+- 10 Multi-Scale Texture & Stroke features (`texture_features.py`)
+-  8 Shape & Geometric Symmetry features (`shape_features.py`)
 
-It outputs these characteristics matched to their file path and textual labels
-directly into `data/features.csv`.
+Note: Feature standardization (Z-score) is NEVER fit across the entire dataset here.
+It is fit strictly inside each training fold in `src/dataset/` and `src/training/`.
 """
+
+from __future__ import annotations
 
 import os
+from pathlib import Path
+from typing import Dict, List
+
 import cv2
 import numpy as np
 import pandas as pd
+from PIL import Image, ImageOps
 
-def compute_color_features(img: np.ndarray) -> tuple:
-    """
-    Computes standard RGB color means and global color variance.
-    
-    Args:
-        img (np.ndarray): Original image natively loaded by OpenCV in BGR.
-        
-    Returns:
-        tuple: (mean_r, mean_g, mean_b, color_variance)
-    """
-    # OpenCV natively opens in BGR mode; map it properly to RGB.
-    rgb_img = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
-    
-    # Calculate independent channel averages
-    mean_r = np.mean(rgb_img[:, :, 0])
-    mean_g = np.mean(rgb_img[:, :, 1])
-    mean_b = np.mean(rgb_img[:, :, 2])
-    
-    # Calculate single global variance for structural diversity mapping
-    color_variance = np.var(rgb_img)
-    
-    return mean_r, mean_g, mean_b, color_variance
+from src.features.color_features import COLOR_FEATURE_NAMES, extract_color_features
+from src.features.shape_features import SHAPE_FEATURE_NAMES, extract_shape_features
+from src.features.texture_features import TEXTURE_FEATURE_NAMES, extract_texture_features
 
-def compute_edge_density(gray_img: np.ndarray) -> float:
-    """
-    Measures ratio of image area representing explicit 'edges' using Canny tracking.
-    
-    Args:
-        gray_img (np.ndarray): Image loaded or cast into grayscale (single channel).
-        
-    Returns:
-        float: Normalized fractional ratio of edge_pixels / total_pixels.
-    """
-    # Default Canny thresholds set to 100/200; produces an identically-sized binary map
-    edges = cv2.Canny(gray_img, 100, 200)
-    
-    # In binary Canny maps, 'edges' are denoted by numerical 255
-    edge_pixels = np.count_nonzero(edges == 255)
-    
-    # Calculate fractional footprint matching the absolute bounds
-    height, width = gray_img.shape
-    total_pixels = height * width
-    
-    if total_pixels == 0:
-        return 0.0
-        
-    edge_density = edge_pixels / total_pixels
-    return float(edge_density)
 
-def compute_symmetry(gray_img: np.ndarray) -> float:
-    """
-    Evaluates geometric horizontal symmetry using pixel MSE differences.
-    
-    Args:
-        gray_img (np.ndarray): Image loaded or cast into grayscale.
-        
-    Returns:
-        float: Standardized similarity bounds `1 - (MSE / MAX_POSSIBLE_MSE)`, mapped [0, 1].
-    """
-    # Execute a horizontal matrix flip (flipCode=1)
-    flipped_img = cv2.flip(gray_img, 1)
-    
-    # Calculate direct pixel intensity divergence leveraging native numpy float computations
-    mse = np.mean((gray_img.astype("float") - flipped_img.astype("float")) ** 2)
-    
-    # Grayscale image domains max out at intensity 255; the absolute worst-case divergence
-    # pixel-to-pixel would be 255 (e.g. comparing pitch black to pure white).
-    max_possible_mse = 255 ** 2
-    
-    # Normalize score projecting into bounded similarity spectrum 
-    symmetry_score = 1 - (mse / max_possible_mse)
-    return float(symmetry_score)
+FEATURE_NAMES: List[str] = (
+    COLOR_FEATURE_NAMES + TEXTURE_FEATURE_NAMES + SHAPE_FEATURE_NAMES
+)
+NUM_HANDCRAFTED_FEATURES: int = len(FEATURE_NAMES)  # 28
 
-def compute_texture_entropy(gray_img: np.ndarray) -> float:
-    """
-    Projects Shannon Entropy calculated against standard grayscaled histograms.
-    
-    Args:
-        gray_img (np.ndarray): Image loaded or cast into grayscale.
-        
-    Returns:
-        float: Computed structural image entropy tracking texture density distributions.
-    """
-    # Initialize a 1D sequence containing the 256 pixel distributions
-    histogram, _ = np.histogram(gray_img.flatten(), bins=256, range=(0, 256))
-    
-    # Normalize histogram to operate strictly on probability vectors
-    probabilities = histogram / np.sum(histogram)
-    
-    # Retain strictly non-zero distributions for numeric logarithm stability 
-    # and forcibly inject an arbitrarily small offset.
-    p = probabilities[probabilities > 0]
-    p = p + 1e-10
-    
-    # Native Numpy translation of iterative Shannon Entropy
-    texture_entropy = -np.sum(p * np.log2(p))
-    return float(texture_entropy)
+# Primary supported extensions per Frozen Research Flow v2 (951 candidate archive images)
+VALID_IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp"}
 
-def generate_feature_table():
-    """
-    Iterates over target data dictionaries, aggregates standard image descriptors
-    from valid `.jpg`, `.jpeg`, `.png` bounds into memory, and natively writes dataframe
-    results mapped back into `data/features.csv`.
-    """
-    root_dir = "data/raw"
-    features_list = []
-    
-    print("Initializing feature extraction...")
-    
-    valid_extensions = {".jpg", ".jpeg", ".png", ".bmp"}
-    
-    total_images = 0
-    unique_classes = set()
 
-    for class_folder in os.listdir(root_dir):
-        # Ignore strictly configured macOS hidden paths
-        if class_folder.startswith("."):
+def load_rgb_image(image_path: str | Path) -> np.ndarray:
+    """Load an image with EXIF orientation applied and return an RGB uint8 array."""
+    with Image.open(image_path) as img:
+        img = ImageOps.exif_transpose(img).convert("RGB")
+        return np.asarray(img, dtype=np.uint8)
+
+
+def extract_28_features_dict(rgb_img: np.ndarray) -> Dict[str, float]:
+    """Extract all 28 handcrafted aesthetic features as a named dictionary."""
+    if rgb_img.dtype != np.uint8:
+        rgb_img = np.clip(rgb_img, 0, 255).astype(np.uint8)
+    gray_img = cv2.cvtColor(rgb_img, cv2.COLOR_RGB2GRAY)
+
+    features: Dict[str, float] = {}
+    features.update(extract_color_features(rgb_img))
+    features.update(extract_texture_features(gray_img))
+    features.update(extract_shape_features(gray_img))
+
+    # Guard against NaN / Inf values
+    for k, v in features.items():
+        if not np.isfinite(v):
+            features[k] = 0.0
+    return features
+
+
+def extract_28_features_from_rgb(rgb_img: np.ndarray) -> np.ndarray:
+    """Extract all 28 handcrafted features as an ordered float32 vector of shape (28,)."""
+    feat_dict = extract_28_features_dict(rgb_img)
+    vec = np.array([feat_dict[name] for name in FEATURE_NAMES], dtype=np.float32)
+    return np.nan_to_num(vec, nan=0.0, posinf=0.0, neginf=0.0)
+
+
+def extract_28_features_from_path(image_path: str | Path) -> np.ndarray:
+    """Load an image from disk and return its 28-D handcrafted feature vector."""
+    rgb = load_rgb_image(image_path)
+    return extract_28_features_from_rgb(rgb)
+
+
+def generate_feature_table(
+    root_dir: str = "data/raw",
+    output_csv: str = "data/features_28d.csv",
+) -> pd.DataFrame:
+    """Scan raw dataset folders and export raw (unnormalized) 28-D features to CSV.
+
+    Useful for EDA, ANOVA/Kruskal-Wallis validation, and precomputing features.
+    """
+    records = []
+    root = Path(root_dir)
+    if not root.exists():
+        raise FileNotFoundError(f"Dataset directory not found: {root}")
+
+    for class_dir in sorted(root.iterdir()):
+        if not class_dir.is_dir() or class_dir.name.startswith("."):
             continue
-            
-        class_path = os.path.join(root_dir, class_folder)
-        
-        if not os.path.isdir(class_path):
-            continue
-            
-        unique_classes.add(class_folder)
-
-        for file_name in os.listdir(class_path):
-            if file_name.startswith("."):
+        for img_file in sorted(class_dir.iterdir()):
+            if img_file.name.startswith("."):
                 continue
-                
-            ext = os.path.splitext(file_name)[1].lower()
-            if ext not in valid_extensions:
+            if img_file.suffix.lower() not in VALID_IMAGE_EXTENSIONS:
                 continue
+            try:
+                rgb = load_rgb_image(img_file)
+                feats = extract_28_features_dict(rgb)
+                feats["image_path"] = str(img_file)
+                feats["label"] = class_dir.name
+                records.append(feats)
+            except Exception as exc:
+                print(f"[WARN] Skipping {img_file}: {exc}")
 
-            file_path = os.path.join(class_path, file_name)
-            
-            # Load raw BGR Image
-            img = cv2.imread(file_path)
-            
-            if img is None:
-                continue
-                
-            # Cast single gray sequence explicitly referenced by structural computations
-            gray_img = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+    df = pd.DataFrame(records)
+    os.makedirs(Path(output_csv).parent, exist_ok=True)
+    df.to_csv(output_csv, index=False)
+    print(f"Extracted {len(FEATURE_NAMES)} features for {len(df)} images -> {output_csv}")
+    return df
 
-            # Compute extraction routines
-            mean_r, mean_g, mean_b, color_var = compute_color_features(img)
-            edge_den = compute_edge_density(gray_img)
-            symmetry = compute_symmetry(gray_img)
-            entropy = compute_texture_entropy(gray_img)
-
-            # Aggregate to target dict sequence
-            features_list.append({
-                "image_path": file_path,
-                "mean_r": mean_r,
-                "mean_g": mean_g,
-                "mean_b": mean_b,
-                "color_variance": color_var,
-                "edge_density": edge_den,
-                "symmetry_score": symmetry,
-                "texture_entropy": entropy,
-                "label": class_folder
-            })
-            
-            total_images += 1
-            if total_images % 50 == 0:
-                print(f"Processed {total_images} images...")
-
-    print("\n--- Extraction Complete ---")
-    
-    df = pd.DataFrame(features_list)
-
-    feature_columns = [
-        "mean_r","mean_g","mean_b",
-        "color_variance",
-        "edge_density",
-        "symmetry_score",
-        "texture_entropy"
-    ]
-
-    stats = {}
-
-    for col in feature_columns:
-        stats[col] = {
-            "mean": float(df[col].mean()),
-            "std": float(df[col].std())
-        }
-
-    import json
-
-    os.makedirs("data/metadata", exist_ok=True)
-
-    with open("data/metadata/feature_stats.json","w") as f:
-        json.dump(stats,f,indent=4)
-    
-    print(f"Total Images Processed: {total_images}")
-    print(f"Total Unique Classes: {len(unique_classes)}")
-    print(f"DataFrame Shape: {df.shape}")
-    
-    output_path = "data/features.csv"
-    df.to_csv(output_path, index=False)
-    print(f"Features natively dumped to => {output_path}")
 
 if __name__ == "__main__":
     generate_feature_table()

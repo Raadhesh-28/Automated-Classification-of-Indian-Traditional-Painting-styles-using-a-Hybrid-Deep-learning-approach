@@ -4,5 +4,10 @@ __pycache__/
 .DS_Store
 /models/
 experiments/
-data/
+data/*
+!data/metadata/
+data/metadata/*
+!data/metadata/class_mapping.json
 .venv
+.vscode/
+*.zip

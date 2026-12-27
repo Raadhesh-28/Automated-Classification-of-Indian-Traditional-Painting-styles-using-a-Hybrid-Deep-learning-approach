@@ -1,12 +1,61 @@
+# Major Project Configuration (v2.0 — Frozen Research Flow & IEEE Paper Aligned)
+# Dual-Stream Gated Networks for Traditional Indian Painting Taxonomy
+
 dataset:
   raw_dir: "data/raw"
-  image_size: 224
-
-training:
-  batch_size: 32
-  epochs: 20
-  learning_rate: 0.0001
+  class_mapping: "data/metadata/class_mapping.json"
+  global_image_size: 384
+  patch_canvas_size: 448
+  patch_window_size: 112
+  patch_stride: 56
+  patch_encoder_size: 224
   num_classes: 8
+  n_splits: 5
+  seed: 42
+  use_multi_scale: true
+  num_patches: 4
 
 model:
-  backbone: "resnet50"
+  # Supported backbones:
+  # - convnext_tiny.fb_in22k_ft_in1k  (Primary recommended, 768-D)
+  # - resnet50                        (CNN benchmark, 2048-D)
+  # - swin_tiny_patch4_window7_224    (Hierarchical ViT benchmark, 768-D)
+  backbone: "convnext_tiny.fb_in22k_ft_in1k"
+  pretrained: true
+  # 4-Tier Fusion Ablation (A1-A4):
+  # 1 = A1: Deep-only Baseline
+  # 2 = A2: Naive Concatenation (deep + 28-D -> MLP)
+  # 3 = A3: Projected Concatenation without Gating (128 + 128 -> 256-D)
+  # 4 = A4: Proposed Adaptive Gated Fusion (128-D)
+  tier: 4
+  proj_dim: 128
+  num_handcrafted: 28
+  # Frozen Eq. 1-3 uses equal-weight averaging (0.5 * F_global + 0.5 * mean(F_patches)).
+  # Set true only for optional attention-pooling ablation.
+  use_attention_pooling: false
+  dropout: 0.3
+
+training:
+  batch_size: 16
+  num_workers: 2
+  stage1_epochs: 12
+  stage1_lr: 0.001
+  stage1_weight_decay: 0.01
+  stage2_epochs: 8
+  stage2_backbone_lr: 0.000005
+  stage2_head_lr: 0.0001
+  stage2_weight_decay: 0.0001
+  label_smoothing: 0.1
+  use_class_weights: true
+  handcrafted_noise_std: 0.05
+  early_stopping_patience: 5
+  grad_clip_norm: 1.0
+
+guardrails:
+  min_confidence: 0.60
+  min_margin: 0.15
+
+output:
+  experiments_dir: "experiments"
+  export_dir: "models/exported"
+  metadata_dir: "data/metadata"
