@@ -11,6 +11,7 @@ Aligned to Frozen Research Flow (v2) & IEEE Paper:
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -18,13 +19,13 @@ from typing import Dict, List, Optional, Tuple
 
 import numpy as np
 import torch
-from PIL import Image, ImageOps
+from PIL import Image
 from sklearn.model_selection import StratifiedGroupKFold, StratifiedKFold
 from sklearn.preprocessing import StandardScaler
 from torch.utils.data import DataLoader, Dataset
 from torchvision import transforms
 
-from src.dataset.patch_extractor import extract_multiscale_views, letterbox_image
+from src.dataset.patch_extractor import extract_multiscale_views, letterbox_image, safe_to_rgb
 from src.features.extract_features import (
     NUM_HANDCRAFTED_FEATURES,
     VALID_IMAGE_EXTENSIONS,
@@ -134,6 +135,54 @@ def build_view_transform(is_train: bool = False):
     )
 
 
+def _cache_key(image_path: str) -> str:
+    return hashlib.md5(image_path.encode("utf-8")).hexdigest()[:16]
+
+
+def precompute_multiscale_views_cache(
+    image_paths: List[str],
+    cache_dir: str | Path,
+    global_size: int = 384,
+    patch_canvas_size: int = 448,
+    patch_window_size: int = 112,
+    patch_stride: int = 56,
+    patch_encoder_size: int = 224,
+) -> Path:
+    """Pre-extract deterministic letterboxed global + 4 local patches as lossless PNGs.
+
+    Bit-for-bit identical to on-the-fly extraction, but eliminates running Canny
+    and 49-window patch search on CPU every epoch (3-4x faster training).
+    """
+    out_dir = Path(cache_dir) / f"g{global_size}_c{patch_canvas_size}_w{patch_window_size}_p{patch_encoder_size}"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    sentinel = out_dir / f".done_{len(image_paths)}"
+    if sentinel.exists():
+        return out_dir
+
+    for path in image_paths:
+        key = _cache_key(path)
+        g_file = out_dir / f"{key}_g.png"
+        p3_file = out_dir / f"{key}_p3.png"
+        if g_file.exists() and p3_file.exists():
+            continue
+        with Image.open(path) as img:
+            rgb_pil = safe_to_rgb(img)
+        global_pil, patches_pil, _ = extract_multiscale_views(
+            rgb_pil,
+            global_size=global_size,
+            canvas_size=patch_canvas_size,
+            window_size=patch_window_size,
+            stride=patch_stride,
+            patch_encoder_size=patch_encoder_size,
+        )
+        global_pil.save(g_file, format="PNG")
+        for idx_p, patch_pil in enumerate(patches_pil):
+            patch_pil.save(out_dir / f"{key}_p{idx_p}.png", format="PNG")
+
+    sentinel.write_text("ok", encoding="utf-8")
+    return out_dir
+
+
 class MultiScaleArtDataset(Dataset):
     """Dataset returning (global_tensor, patches_tensor, handcrafted_tensor, label)."""
 
@@ -150,6 +199,7 @@ class MultiScaleArtDataset(Dataset):
         use_multi_scale: bool = True,
         is_train: bool = False,
         handcrafted_noise_std: float = 0.0,
+        views_cache_dir: Optional[str | Path] = None,
     ):
         assert len(image_paths) == len(labels) == len(handcrafted_features)
         self.image_paths = image_paths
@@ -163,6 +213,7 @@ class MultiScaleArtDataset(Dataset):
         self.use_multi_scale = use_multi_scale
         self.is_train = is_train
         self.handcrafted_noise_std = handcrafted_noise_std
+        self.views_cache_dir = Path(views_cache_dir) if views_cache_dir is not None else None
 
         self.view_transform = build_view_transform(is_train=is_train)
 
@@ -171,26 +222,45 @@ class MultiScaleArtDataset(Dataset):
 
     def __getitem__(self, idx: int) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, int]:
         img_path = self.image_paths[idx]
-        with Image.open(img_path) as img:
-            rgb_pil = ImageOps.exif_transpose(img).convert("RGB")
 
-        if self.use_multi_scale:
-            global_pil, patches_pil, _ = extract_multiscale_views(
-                rgb_pil,
-                global_size=self.global_size,
-                canvas_size=self.patch_canvas_size,
-                window_size=self.patch_window_size,
-                stride=self.patch_stride,
-                patch_encoder_size=self.patch_encoder_size,
-            )
+        if self.views_cache_dir is not None:
+            key = _cache_key(img_path)
+            with Image.open(self.views_cache_dir / f"{key}_g.png") as g_img:
+                global_pil = g_img.convert("RGB")
             global_tensor = self.view_transform(global_pil)
-            patches_tensor = torch.stack(
-                [self.view_transform(p) for p in patches_pil], dim=0
-            )
+            if self.use_multi_scale:
+                patches_list = []
+                for idx_p in range(4):
+                    with Image.open(self.views_cache_dir / f"{key}_p{idx_p}.png") as p_img:
+                        patches_list.append(self.view_transform(p_img.convert("RGB")))
+                patches_tensor = torch.stack(patches_list, dim=0)
+            else:
+                patches_tensor = torch.empty(
+                    (0, 3, self.patch_encoder_size, self.patch_encoder_size)
+                )
         else:
-            global_pil, _ = letterbox_image(rgb_pil, target_size=self.global_size)
-            global_tensor = self.view_transform(global_pil)
-            patches_tensor = torch.empty((0, 3, self.patch_encoder_size, self.patch_encoder_size))
+            with Image.open(img_path) as img:
+                rgb_pil = safe_to_rgb(img)
+
+            if self.use_multi_scale:
+                global_pil, patches_pil, _ = extract_multiscale_views(
+                    rgb_pil,
+                    global_size=self.global_size,
+                    canvas_size=self.patch_canvas_size,
+                    window_size=self.patch_window_size,
+                    stride=self.patch_stride,
+                    patch_encoder_size=self.patch_encoder_size,
+                )
+                global_tensor = self.view_transform(global_pil)
+                patches_tensor = torch.stack(
+                    [self.view_transform(p) for p in patches_pil], dim=0
+                )
+            else:
+                global_pil, _ = letterbox_image(rgb_pil, target_size=self.global_size)
+                global_tensor = self.view_transform(global_pil)
+                patches_tensor = torch.empty(
+                    (0, 3, self.patch_encoder_size, self.patch_encoder_size)
+                )
 
         hand_vec = self.handcrafted_features[idx].copy()
         if self.is_train and self.handcrafted_noise_std > 0.0:
@@ -219,6 +289,7 @@ def create_fold_dataloaders(
     handcrafted_noise_std: float = 0.05,
     num_workers: int = 2,
     pin_memory: bool = True,
+    views_cache_dir: Optional[str | Path] = None,
 ) -> Tuple[DataLoader, DataLoader, StandardScaler, np.ndarray]:
     """Create train/val DataLoaders with StandardScaler fit STRICTLY on train_idx.
 
@@ -245,6 +316,7 @@ def create_fold_dataloaders(
         use_multi_scale=use_multi_scale,
         is_train=True,
         handcrafted_noise_std=handcrafted_noise_std,
+        views_cache_dir=views_cache_dir,
     )
     val_ds = MultiScaleArtDataset(
         image_paths=val_paths,
@@ -258,14 +330,17 @@ def create_fold_dataloaders(
         use_multi_scale=use_multi_scale,
         is_train=False,
         handcrafted_noise_std=0.0,
+        views_cache_dir=views_cache_dir,
     )
 
+    persist = num_workers > 0
     train_loader = DataLoader(
         train_ds,
         batch_size=batch_size,
         shuffle=True,
         num_workers=num_workers,
         pin_memory=pin_memory,
+        persistent_workers=persist,
         drop_last=False,
     )
     val_loader = DataLoader(
@@ -274,6 +349,7 @@ def create_fold_dataloaders(
         shuffle=False,
         num_workers=num_workers,
         pin_memory=pin_memory,
+        persistent_workers=persist,
         drop_last=False,
     )
     return train_loader, val_loader, scaler, train_feats

@@ -37,8 +37,10 @@ VALID_IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp"}
 def load_rgb_image(image_path: str | Path) -> np.ndarray:
     """Load an image with EXIF orientation applied and return an RGB uint8 array."""
     with Image.open(image_path) as img:
-        img = ImageOps.exif_transpose(img).convert("RGB")
-        return np.asarray(img, dtype=np.uint8)
+        img = ImageOps.exif_transpose(img)
+        if img.mode == "P" and "transparency" in img.info:
+            img = img.convert("RGBA")
+        return np.asarray(img.convert("RGB"), dtype=np.uint8)
 
 
 def extract_28_features_dict(rgb_img: np.ndarray) -> Dict[str, float]:

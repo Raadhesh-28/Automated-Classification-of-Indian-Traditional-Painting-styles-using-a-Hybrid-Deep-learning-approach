@@ -93,7 +93,10 @@ def audit_dataset(
 
             try:
                 with Image.open(full_path) as img:
-                    img = ImageOps.exif_transpose(img).convert("RGB")
+                    img = ImageOps.exif_transpose(img)
+                    if img.mode == "P" and "transparency" in img.info:
+                        img = img.convert("RGBA")
+                    img = img.convert("RGB")
                     w, h = img.size
                     dhash = _compute_dhash(img)
                 sha256 = _compute_sha256(full_path)

@@ -27,6 +27,14 @@ import numpy as np
 from PIL import Image, ImageOps
 
 
+def safe_to_rgb(image: Image.Image) -> Image.Image:
+    """Apply EXIF orientation and convert to RGB without PIL palette-transparency warnings."""
+    img = ImageOps.exif_transpose(image)
+    if img.mode == "P" and "transparency" in img.info:
+        img = img.convert("RGBA")
+    return img.convert("RGB")
+
+
 def letterbox_image(
     image: Image.Image,
     target_size: int,
@@ -38,7 +46,7 @@ def letterbox_image(
     Returns (letterboxed_pil, (x0, y0, x1, y1)) where (x0, y0, x1, y1) is the
     valid artwork-content rectangle inside the padded canvas.
     """
-    img = ImageOps.exif_transpose(image).convert("RGB")
+    img = safe_to_rgb(image)
     w, h = img.size
     if w <= 0 or h <= 0:
         raise ValueError(f"Invalid image dimensions: {(w, h)}")
@@ -72,7 +80,7 @@ def extract_multiscale_views(
         patches: List of 4 PIL Images of size (patch_encoder_size, patch_encoder_size)
         coords: List of 4 (x, y, window_size, window_size) coordinates on the 448x448 canvas
     """
-    img = ImageOps.exif_transpose(image).convert("RGB")
+    img = safe_to_rgb(image)
     global_view, _ = letterbox_image(img, target_size=global_size)
     work_canvas, (cx0, cy0, cx1, cy1) = letterbox_image(img, target_size=canvas_size)
 

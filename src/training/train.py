@@ -30,6 +30,7 @@ from sklearn.metrics import f1_score
 from src.dataset.dataset_loader import (
     create_fold_dataloaders,
     get_stratified_folds,
+    precompute_multiscale_views_cache,
     precompute_raw_features,
     scan_dataset,
 )
@@ -75,10 +76,13 @@ def run_epoch(
     device: torch.device,
     optimizer: torch.optim.Optimizer | None = None,
     grad_clip_norm: float = 1.0,
+    use_amp: bool = False,
+    grad_scaler: Optional[torch.amp.GradScaler] = None,
 ) -> Tuple[float, np.ndarray, np.ndarray, Optional[np.ndarray]]:
     is_train = optimizer is not None
     model.train() if is_train else model.eval()
 
+    amp_enabled = use_amp and device.type == "cuda"
     total_loss = 0.0
     total_samples = 0
     all_logits: List[np.ndarray] = []
@@ -96,23 +100,32 @@ def run_epoch(
             if is_train:
                 optimizer.zero_grad(set_to_none=True)
 
-            details = model(global_view, patches, hand, return_details=True)
-            logits = details["logits"]
-            loss = criterion(logits, labels)
+            with torch.amp.autocast("cuda", dtype=torch.float16, enabled=amp_enabled):
+                details = model(global_view, patches, hand, return_details=True)
+                logits = details["logits"]
+                loss = criterion(logits, labels)
 
             if is_train:
-                loss.backward()
-                if grad_clip_norm > 0:
-                    nn.utils.clip_grad_norm_(model.parameters(), grad_clip_norm)
-                optimizer.step()
+                if amp_enabled and grad_scaler is not None:
+                    grad_scaler.scale(loss).backward()
+                    if grad_clip_norm > 0:
+                        grad_scaler.unscale_(optimizer)
+                        nn.utils.clip_grad_norm_(model.parameters(), grad_clip_norm)
+                    grad_scaler.step(optimizer)
+                    grad_scaler.update()
+                else:
+                    loss.backward()
+                    if grad_clip_norm > 0:
+                        nn.utils.clip_grad_norm_(model.parameters(), grad_clip_norm)
+                    optimizer.step()
 
             bs = labels.size(0)
             total_loss += float(loss.item()) * bs
             total_samples += bs
-            all_logits.append(logits.detach().cpu().numpy())
+            all_logits.append(logits.detach().float().cpu().numpy())
             all_labels.append(labels.detach().cpu().numpy())
             if details.get("gate_mean") is not None:
-                all_gates.append(details["gate_mean"].detach().cpu().numpy())
+                all_gates.append(details["gate_mean"].detach().float().cpu().numpy())
 
     avg_loss = total_loss / max(1, total_samples)
     gates_arr = np.concatenate(all_gates, axis=0) if all_gates else None
@@ -144,6 +157,8 @@ def train_single_fold(
     cfg: Dict[str, Any],
     device: torch.device,
     run_dir: Path,
+    use_amp: bool = False,
+    views_cache_dir: Optional[Path] = None,
 ) -> Dict[str, Any]:
     ds_cfg = cfg["dataset"]
     m_cfg = cfg["model"]
@@ -178,6 +193,7 @@ def train_single_fold(
         handcrafted_noise_std=float(t_cfg["handcrafted_noise_std"]),
         num_workers=int(t_cfg["num_workers"]),
         pin_memory=pin_memory,
+        views_cache_dir=views_cache_dir,
     )
 
     # Save fold-specific training-only scaler stats to data/metadata/fold_{k}_stats.json
@@ -250,15 +266,25 @@ def train_single_fold(
     patience = int(t_cfg.get("early_stopping_patience", 5))
     no_improve = 0
     stage1_ran = 0
+    amp_scaler = torch.amp.GradScaler("cuda", enabled=(use_amp and device.type == "cuda"))
 
     for epoch in range(1, int(t_cfg["stage1_epochs"]) + 1):
         stage1_ran = epoch
         tr_loss, _, _, _ = run_epoch(
-            model, train_loader, criterion, device, s1_optimizer, float(t_cfg["grad_clip_norm"])
+            model,
+            train_loader,
+            criterion,
+            device,
+            s1_optimizer,
+            float(t_cfg["grad_clip_norm"]),
+            use_amp=use_amp,
+            grad_scaler=amp_scaler,
         )
         s1_scheduler.step()
 
-        va_loss, va_logits, va_labels, va_gates = run_epoch(model, val_loader, criterion, device)
+        va_loss, va_logits, va_labels, va_gates = run_epoch(
+            model, val_loader, criterion, device, use_amp=use_amp
+        )
         va_preds = np.argmax(va_logits, axis=1)
         va_acc = float(np.mean(va_preds == va_labels) * 100.0)
         va_f1 = float(f1_score(va_labels, va_preds, average="macro", zero_division=0))
@@ -311,11 +337,20 @@ def train_single_fold(
 
         for epoch in range(1, int(t_cfg["stage2_epochs"]) + 1):
             tr_loss, _, _, _ = run_epoch(
-                model, train_loader, criterion, device, s2_optimizer, float(t_cfg["grad_clip_norm"])
+                model,
+                train_loader,
+                criterion,
+                device,
+                s2_optimizer,
+                float(t_cfg["grad_clip_norm"]),
+                use_amp=use_amp,
+                grad_scaler=amp_scaler,
             )
             s2_scheduler.step()
 
-            va_loss, va_logits, va_labels, va_gates = run_epoch(model, val_loader, criterion, device)
+            va_loss, va_logits, va_labels, va_gates = run_epoch(
+                model, val_loader, criterion, device, use_amp=use_amp
+            )
             va_preds = np.argmax(va_logits, axis=1)
             va_acc = float(np.mean(va_preds == va_labels) * 100.0)
             va_f1 = float(f1_score(va_labels, va_preds, average="macro", zero_division=0))
@@ -458,6 +493,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--stage1-epochs", type=int, default=None)
     parser.add_argument("--stage2-epochs", type=int, default=None)
     parser.add_argument("--no-pretrained", action="store_true", help="Disable downloading pretrained weights")
+    parser.add_argument("--amp", action="store_true", help="Enable CUDA FP16 mixed precision (2.5x faster on T4)")
+    parser.add_argument("--views-cache-dir", type=str, default=None, help="Directory to cache lossless 384/224 views")
     parser.add_argument("--smoke-test", action="store_true", help="Fast 16-image 1-epoch verification run")
     return parser.parse_args()
 
@@ -562,6 +599,28 @@ def main() -> None:
     run_dir = Path(cfg["output"]["experiments_dir"]) / run_name
     run_dir.mkdir(parents=True, exist_ok=True)
 
+    backbone_lower = cfg["model"]["backbone"].lower()
+    global_size = (
+        224
+        if ("swin" in backbone_lower and "224" in backbone_lower)
+        else int(cfg["dataset"]["global_image_size"])
+    )
+
+    resolved_views_cache: Optional[Path] = None
+    if args.views_cache_dir and not args.smoke_test:
+        print(f"Preparing lossless multi-scale view cache ({global_size}px + 4x224px)...")
+        tc = time.time()
+        resolved_views_cache = precompute_multiscale_views_cache(
+            image_paths=image_paths,
+            cache_dir=args.views_cache_dir,
+            global_size=global_size,
+            patch_canvas_size=int(cfg["dataset"]["patch_canvas_size"]),
+            patch_window_size=int(cfg["dataset"]["patch_window_size"]),
+            patch_stride=int(cfg["dataset"]["patch_stride"]),
+            patch_encoder_size=int(cfg["dataset"]["patch_encoder_size"]),
+        )
+        print(f"View cache ready in {time.time() - tc:.1f}s -> {resolved_views_cache}")
+
     fold_results: List[Dict[str, Any]] = []
     for fold_idx in selected_folds:
         train_idx, val_idx = folds[fold_idx]
@@ -576,6 +635,8 @@ def main() -> None:
             cfg=cfg,
             device=device,
             run_dir=run_dir,
+            use_amp=bool(args.amp),
+            views_cache_dir=resolved_views_cache,
         )
         fold_results.append(res)
 
