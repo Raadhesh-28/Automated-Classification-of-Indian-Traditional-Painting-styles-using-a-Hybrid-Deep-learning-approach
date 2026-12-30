@@ -623,6 +623,26 @@ def main() -> None:
 
     fold_results: List[Dict[str, Any]] = []
     for fold_idx in selected_folds:
+        fold_dir = run_dir / f"fold_{fold_idx}"
+        existing_metrics = fold_dir / "metrics.json"
+        existing_oof = fold_dir / "oof_predictions.npz"
+        existing_ckpt = fold_dir / f"fold_{fold_idx}_best.pt"
+        if (
+            not args.smoke_test
+            and existing_metrics.exists()
+            and existing_oof.exists()
+            and existing_ckpt.exists()
+        ):
+            with existing_metrics.open("r", encoding="utf-8") as f:
+                res = json.load(f)
+            res["checkpoint_path"] = str(existing_ckpt)
+            print(
+                f"[Fold {fold_idx}] Already completed on disk — auto-resuming "
+                f"(Acc={res['accuracy']:.2f}%, MacroF1={res['macro_f1']:.4f})."
+            )
+            fold_results.append(res)
+            continue
+
         train_idx, val_idx = folds[fold_idx]
         res = train_single_fold(
             fold_idx=fold_idx,
